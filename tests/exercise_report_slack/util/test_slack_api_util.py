@@ -318,3 +318,54 @@ class TestGetReplies:
                 mock.call(channel="CHANNEL_ID", ts="1234567890.000001", cursor="abcdefg"),
             ]
         )
+
+
+@pytest.mark.parametrize(
+    "method,operation,args,error",
+    [
+        ("conversations_list", get_channel_id, ("exercise",), "invalid_auth"),
+        ("users_info", get_user_name, ("U1",), "token_revoked"),
+        ("chat_postMessage", post_message, ("C1", "test"), "not_in_channel"),
+        ("conversations_history", get_channel_message, ("C1", 1, 2), "channel_not_found"),
+        ("conversations_replies", get_replies, ("C1", {"thread_ts": "1"}), "thread_not_found"),
+    ],
+)
+def test_api_error_is_propagated(method, operation, args, error):
+    """認証エラーや不正な引数に対する Slack のエラーを呼び出し元に返す。"""
+    failure = SlackApiError("Slack API error", response={"ok": False, "error": error})
+    with mock.patch("exercise_report_slack.util.slack_api_util.client") as client:
+        request = getattr(client, method)
+        request.side_effect = failure
+        with pytest.raises(SlackApiError) as caught:
+            operation(*args)
+
+        assert caught.value is failure
+        request.assert_called_once()
+
+
+def test_history_error_on_second_page_does_not_return_partial_results():
+    """2 ページ目の取得に失敗した場合、1 ページ目だけを返さない。"""
+    first_page = create_return_object(
+        {
+            "messages": [{"text": "first"}],
+            "has_more": True,
+            "response_metadata": {"next_cursor": "NEXT"},
+        }
+    )
+    failure = SlackApiError("Invalid cursor", response={"ok": False, "error": "invalid_cursor"})
+    with mock.patch("exercise_report_slack.util.slack_api_util.client") as client:
+        client.conversations_history.side_effect = [first_page, failure]
+        with mock.patch("exercise_report_slack.util.slack_api_util.sleep"):
+            with pytest.raises(SlackApiError) as caught:
+                get_channel_message("C1", 1, 2)
+
+        assert caught.value is failure
+        client.conversations_history.assert_called_with(channel="C1", oldest=1, latest=2, cursor="NEXT")
+
+
+def test_user_response_without_a_name_is_not_silently_accepted():
+    """ユーザ名が含まれない応答を検出する。"""
+    with mock.patch("exercise_report_slack.util.slack_api_util.client") as client:
+        client.users_info.return_value = {"user": {}}
+        with pytest.raises(KeyError, match="real_name"):
+            get_user_name("U1")
